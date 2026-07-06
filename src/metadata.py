@@ -299,7 +299,7 @@ def _reduce_dataset(df: pd.DataFrame, reduce_param: float | int | None) -> pd.Da
         return df.sample(frac=reduce_param, random_state=42)
     if isinstance(reduce_param, int) and reduce_param > 1:
         return df.sample(n=min(reduce_param, len(df)), random_state=42)
-    raise ValueError("reduce_param musi być None, float w (0,1] albo int > 1")
+    raise ValueError("reduce_param must be None, a float in (0, 1], or an int > 1")
 
 
 def _filter_dataset(df: pd.DataFrame, filter: dict[str, list[str]]) -> pd.DataFrame:

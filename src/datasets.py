@@ -1,109 +1,133 @@
-import math
-from typing import Literal
-import random
-import itertools
+"""Audio datasets, spectrogram processors, scalers, and the training pipeline.
 
-import torch
-import pandas as pd
+This module provides the core building blocks used at both training and
+inference time:
+
+* ``AudioLoader`` streams window pairs of noisy and clean audio.
+* ``SpectrogramProcessor`` subclasses convert waveforms to spectrograms.
+* ``Scaler`` subclasses convert between magnitude, dB, and HiFi-GAN log
+  scales.
+* ``Normalizer`` subclasses map dB-scale spectrograms to a fixed range.
+* ``AudioAugmentor`` applies SpecAugment-style time/frequency masking.
+* ``TrimAdjuster`` crops spectrograms to a fixed target shape.
+* ``DataPipeline`` composes the above into a single ``forward`` call.
+* ``AudioDataModule`` is the corresponding PyTorch Lightning DataModule.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Generator
+
 import pytorch_lightning as pl
 import torch
+import torch.nn as nn
 import torchaudio
 import torchaudio.transforms as T
-from torch.utils.data import IterableDataset, get_worker_info, DataLoader
-import torch.nn as nn
+from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
 from src.configs import (
-    MixingAudioDatasetConfig, 
-    AudioPreprocessorConfig, 
-    AudioAugumentorConfig
+    AudioAugmentorConfig,
+    AudioPreprocessorConfig,
+    MixingAudioDatasetConfig,
+    NormalizerConfig,
 )
 
+
+# ---------------------------------------------------------------------------
+# Abstract base classes
+# ---------------------------------------------------------------------------
+
+
 class Normalizer(nn.Module):
-    def __init__(self) -> None:
-        super().__init__()
+    """Base class for spectrogram normalisers."""
 
     def forward(self, spec: torch.Tensor) -> torch.Tensor:
         raise NotImplementedError
 
 
 class Scaler(nn.Module):
-    def __init__(self) -> None:
-        super().__init__()
+    """Base class for spectrogram scale converters."""
 
     def forward(self, spec: torch.Tensor) -> torch.Tensor:
         raise NotImplementedError
-    
+
 
 class SpectrogramProcessor(nn.Module):
-    def __init__(self) -> None:
-        super().__init__()
+    """Base class for waveform-to-spectrogram processors."""
 
     def forward(self, spec: torch.Tensor) -> torch.Tensor:
         raise NotImplementedError
-    
+
 
 class Adjuster(nn.Module):
-    def __init__(self) -> None:
-        super().__init__()
+    """Base class for spectrogram shape adjusters (crop / pad)."""
 
     def forward(self, spec: torch.Tensor) -> torch.Tensor:
         raise NotImplementedError
 
 
-# ====================================================
-# Implementations  
-# ====================================================
+# ---------------------------------------------------------------------------
+# Streaming audio loader
+# ---------------------------------------------------------------------------
+
 
 class AudioLoader(IterableDataset):
-    """Dataset for loading clean and noisy audio at random SNR levels."""
+    """Streams matched noisy/clean audio windows from paired file lists.
+
+    The dataset expects two aligned lists of file paths (one for the noisy
+    signal and one for the clean reference). Files are split into equally
+    sized windows and yielded as ``(noisy_window, clean_window)`` tensors.
+    Padding is applied for signals shorter than the target window.
+    """
+
     def __init__(
-            self,
-            clean_filepaths: list[str],
-            noisy_filepaths: list[str],
-            config: MixingAudioDatasetConfig,
-            skip_ratio: int = 1
+        self,
+        clean_filepaths: list[str],
+        noisy_filepaths: list[str],
+        config: MixingAudioDatasetConfig,
+        skip_ratio: int = 1,
     ) -> None:
+        super().__init__()
         self.clean_paths = clean_filepaths
         self.noisy_paths = noisy_filepaths
-        self.c = config
-        self.sr = skip_ratio
-        
-        self.segment_samples = int(self.c.segment_sec * self.c.sample_rate)
-        self.overlap_samples = int(self.c.overlap * self.c.sample_rate)
-        
+        self.cfg = config
+        self.skip_ratio = skip_ratio
+
+        self.segment_samples = int(self.cfg.segment_sec * self.cfg.sample_rate)
+        self.overlap_samples = int(self.cfg.overlap * self.cfg.sample_rate)
         self.base_step = self.segment_samples - self.overlap_samples
-        
+
     def load_audio(self, path: str) -> torch.Tensor:
-        """Load audio from a given file path."""
+        """Load a mono waveform, validating that the sample rate matches."""
         waveform, sr = torchaudio.load(path)
-        
-        if sr != self.c.sample_rate:
-            raise ValueError(f"Sample rate mismatch: expected {self.c.sample_rate}, got {sr}")
-        
+        if sr != self.cfg.sample_rate:
+            raise ValueError(
+                f"Sample rate mismatch: expected {self.cfg.sample_rate}, got {sr} for {path}"
+            )
         return waveform.squeeze(0)
 
     def align_probe(self, audio: torch.Tensor) -> torch.Tensor:
-        """Align audio into overlapping windows of fixed size. 
-        Pads if audio is too short, truncates remainder if longer."""
-        L = audio.shape[0]
-        W = self.segment_samples
-        S = self.base_step
+        """Split ``audio`` into fixed-size (optionally overlapping) windows.
 
-        if L < W:
-            # Jeśli audio jest krótsze niż wymagana długość okna - dopełniamy (padding)
-            pad_amount = W - L
+        Pads with zeros when the audio is shorter than a single window and
+        drops the remainder that does not fit an integer number of windows.
+        """
+        length = audio.shape[0]
+        window = self.segment_samples
+        step = self.base_step
+
+        if length < window:
+            pad_amount = window - length
             audio = torch.nn.functional.pad(audio, (0, pad_amount))
             return audio.unsqueeze(0)
-        else:
-            windows = audio.unfold(0, W, S)
-            return windows
+        return audio.unfold(0, window, step)
 
     def __iter__(self) -> Generator[tuple[torch.Tensor, torch.Tensor], None, None]:
-        """Iterator to yield noisy and clean audio pairs."""
         worker_info = get_worker_info()
         clean_paths = self.clean_paths[:]
         noisy_paths = self.noisy_paths[:]
-        
+
         if worker_info is not None:
             per_worker = int(math.ceil(len(clean_paths) / float(worker_info.num_workers)))
             worker_id = worker_info.id
@@ -118,134 +142,127 @@ class AudioLoader(IterableDataset):
 
             noisy_windows = self.align_probe(noisy_audio)
             clean_windows = self.align_probe(clean_audio)
-
             num_windows = min(noisy_windows.shape[0], clean_windows.shape[0])
 
-            for i in range(0, num_windows, self.sr):
+            for i in range(0, num_windows, self.skip_ratio):
                 yield noisy_windows[i], clean_windows[i]
 
 
-# ======= Spectrogram Processors =======
+# ---------------------------------------------------------------------------
+# Spectrogram processors
+# ---------------------------------------------------------------------------
+
 
 class AmplitudeSpectrogramProcessor(SpectrogramProcessor):
-    """Compute amplitude spectrograms from audio signals."""
-    def __init__(
-            self,
-            config: AudioPreprocessorConfig
-    ) -> None:
+    """Compute amplitude STFT spectrograms from mono waveforms."""
+
+    def __init__(self, config: AudioPreprocessorConfig) -> None:
         super().__init__()
-        self.c = config
+        self.cfg = config
         self.spectrogram = T.Spectrogram(
-            n_fft=self.c.n_fft,
-            win_length=self.c.window_length,
-            hop_length=self.c.hop_length
+            n_fft=self.cfg.n_fft,
+            win_length=self.cfg.window_length,
+            hop_length=self.cfg.hop_length,
         )
-    
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Compute amplitude spectrogram and add channel dimension."""
         x = self.spectrogram(x)
         return x.unsqueeze(1)
 
 
 class MelSpectrogramProcessor(SpectrogramProcessor):
-    """Compute mel spectrograms from audio signals."""
-    def __init__(
-            self,
-            config: AudioPreprocessorConfig
-    ) -> None:
+    """Compute mel spectrograms from mono waveforms."""
+
+    def __init__(self, config: AudioPreprocessorConfig) -> None:
         super().__init__()
-        self.c = config
+        self.cfg = config
         self.mel_spectrogram = T.MelSpectrogram(
-            sample_rate=self.c.sample_rate,
-            n_fft=self.c.n_fft,
-            win_length=self.c.window_length,
-            hop_length=self.c.hop_length,
-            n_mels=self.c.n_mels,
+            sample_rate=self.cfg.sample_rate,
+            n_fft=self.cfg.n_fft,
+            win_length=self.cfg.window_length,
+            hop_length=self.cfg.hop_length,
+            n_mels=self.cfg.n_mels,
             f_min=0,
-            f_max=self.c.sample_rate // 2,
-            power=1.0 if self.c.spec_type == "amplitude" else 2.0,
-            mel_scale=self.c.mel_scale,
-            norm=self.c.mel_scale,
+            f_max=self.cfg.sample_rate // 2,
+            power=1.0 if self.cfg.spec_type == "amplitude" else 2.0,
+            mel_scale=self.cfg.mel_scale,
+            norm=self.cfg.mel_scale,
             center=False,
         )
-    
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Compute mel spectrogram and add channel dimension."""
         x = self.mel_spectrogram(x)
         return x.unsqueeze(1)
 
 
-# ======= Scalers =======
+# ---------------------------------------------------------------------------
+# Scale converters
+# ---------------------------------------------------------------------------
+
 
 class AudioToDBScaler(Scaler):
-    """Convert amplitude or power spectrograms to decibel scale."""
+    """Convert amplitude or power spectrograms to the decibel scale."""
+
     def __init__(self, audio_preprocessor_config: AudioPreprocessorConfig) -> None:
         super().__init__()
         self.top_db = audio_preprocessor_config.top_db
         self.stype = audio_preprocessor_config.spec_type
         self.amplitude_to_db = T.AmplitudeToDB(top_db=self.top_db, stype=self.stype)
-    
+
     def forward(self, spec: torch.Tensor) -> torch.Tensor:
-        """Convert amplitude or power spectrogram to decibel scale."""
         return self.amplitude_to_db(spec)
-    
+
 
 class DBToLogScaler(Scaler):
-    """
-    Convert decibel spectrograms to the scale used by HiFi-GAN.
-    HiFi-GAN uses a log10 scale with a specific top_db, so we need to convert from the standard amplitude-to-dB scale to the HiFi-GAN scale.
+    """Convert decibel spectrograms into the natural-log scale used by HiFi-GAN.
 
-    The conversion is as follows:
-    1. Convert from dB to linear scale using the formula: linear = 10^(dB / divider), where divider is 10 for amplitude spectrograms and 20 for power spectrograms.
-    2. Apply natural logarithm and clamping as per HiFi-GAN implementation.
+    HiFi-GAN was trained on ``log(clamp(linear_mel, min=1e-5))``. To feed
+    predictions from a dB-scale generator into HiFi-GAN we first invert the
+    ``AmplitudeToDB`` transform and then take the natural logarithm.
     """
+
     def __init__(self, audio_preprocessor_config: AudioPreprocessorConfig) -> None:
         super().__init__()
         self.cfg = audio_preprocessor_config
-        self.factor = self._determine_factor(audio_preprocessor_config)
-
-    def _determine_factor(self, cfg: AudioPreprocessorConfig) -> float:
-        """Determine the divider factor based on the spectrogram type."""
-        return 20.0 if cfg.spec_type == "amplitude" else 10.0
+        self.factor = 20.0 if self.cfg.spec_type == "amplitude" else 10.0
 
     def forward(self, spec_db: torch.Tensor) -> torch.Tensor:
-        """Convert decibel spectrogram to log scale used by HiFi-GAN."""
         spec_linear = torch.pow(10.0, spec_db / self.factor)
         spec_log = torch.log(torch.clamp(spec_linear, min=1e-5))
         return spec_log
-    
+
 
 class AmplitudeToLog1pScaler(Scaler):
-    """Convert amplitude spectrograms to log1p scale."""
-    def __init__(self) -> None:
-        super().__init__()
+    """Compress amplitude spectrograms via ``log1p`` (unused in MelReGAN)."""
 
     def forward(self, spec: torch.Tensor) -> torch.Tensor:
-        """Convert amplitude spectrogram to log1p scale."""
-        spec = torch.log1p(spec)
-        return spec
+        return torch.log1p(spec)
 
 
-# ======= Normalizers =======
+# ---------------------------------------------------------------------------
+# Normalisers
+# ---------------------------------------------------------------------------
+
 
 class StandardNormalizer(Normalizer):
-    """Normalize spectrograms using standard normalization."""
+    """Standard-score normaliser using precomputed mean and standard deviation."""
+
     def __init__(self, config: NormalizerConfig) -> None:
         super().__init__()
         self.mean = config.mean
         self.std = config.std
 
-    def normalize_standard(self, spec: torch.Tensor) -> torch.Tensor:
-        """Normalize spectrogram using standard normalization."""
-        return (spec - self.mean) / (self.std + 1e-12)
-
     def forward(self, spec: torch.Tensor) -> torch.Tensor:
-        """Normalize spectrogram using standard normalization."""
-        return self.normalize_standard(spec)
+        return (spec - self.mean) / (self.std + 1e-12)
 
 
 class MinMaxFixedNormalizer(Normalizer):
-    """Normalize spectrograms using fixed min-max scaling."""
+    """Fixed-range dB normaliser that maps ``[min_db, max_db]`` to ``[-1, 1]`` or ``[0, 1]``.
+
+    The inverse ``denormalize`` mapping is provided so downstream losses can
+    reconstruct dB-scale spectrograms for computing linear-domain losses.
+    """
+
     def __init__(self, config: NormalizerConfig) -> None:
         super().__init__()
         self.min_db = config.min_db
@@ -254,81 +271,91 @@ class MinMaxFixedNormalizer(Normalizer):
         self.scale_type = config.scale_type
 
     def forward(self, spec_db: torch.Tensor) -> torch.Tensor:
-        """Normalize spectrogram from decibel scale to normalized scale."""
         spec_db = torch.clamp(spec_db, min=self.min_db, max=self.max_db)
         spec_norm = (spec_db - self.min_db) / (self.db_range + 1e-12)
         if self.scale_type == "0_1":
             return spec_norm
-        else:
-            return spec_norm * 2.0 - 1.0
+        return spec_norm * 2.0 - 1.0
 
     def denormalize(self, spec_norm: torch.Tensor) -> torch.Tensor:
-        """Denormalize spectrogram from normalized scale back to decibel scale."""
         if self.scale_type == "0_1":
             spec_0_1 = spec_norm
         else:
             spec_0_1 = (spec_norm + 1.0) / 2.0
-        spec_db = spec_0_1 * self.db_range + self.min_db
-        return spec_db
+        return spec_0_1 * self.db_range + self.min_db
 
 
-# ======= Augumentors =======
+# ---------------------------------------------------------------------------
+# Augmentor and adjuster
+# ---------------------------------------------------------------------------
+
 
 class AudioAugmentor(nn.Module):
-    """Applies time and frequency masking to spectrograms."""
+    """SpecAugment-style time and frequency masking for training-time augmentation."""
+
     def __init__(
-            self,
-            augumentor_config: AudioAugumentorConfig,
-            audio_preprocessor_config: AudioPreprocessorConfig
+        self,
+        augmentor_config: AudioAugmentorConfig,
+        audio_preprocessor_config: AudioPreprocessorConfig,
     ) -> None:
         super().__init__()
-        self.a_c = augumentor_config
-        self.ap_c = audio_preprocessor_config
-        self.time_mask_param = int(self.a_c.time_mask_secs * self.ap_c.sample_rate / self.ap_c.hop_length)
-        self.freq_mask_param = self.a_c.freq_mask_bins
-        self.time_mask = T.TimeMasking(time_mask_param=self.time_mask_param) if self.time_mask_param != 0 else None
-        self.freq_mask = T.FrequencyMasking(freq_mask_param=self.freq_mask_param) if self.freq_mask_param is not None else None
+        self.aug_cfg = augmentor_config
+        self.audio_cfg = audio_preprocessor_config
+        self.time_mask_param = int(
+            self.aug_cfg.time_mask_secs * self.audio_cfg.sample_rate / self.audio_cfg.hop_length
+        )
+        self.freq_mask_param = self.aug_cfg.freq_mask_bins
+        self.time_mask = (
+            T.TimeMasking(time_mask_param=self.time_mask_param)
+            if self.time_mask_param != 0
+            else None
+        )
+        self.freq_mask = (
+            T.FrequencyMasking(freq_mask_param=self.freq_mask_param)
+            if self.freq_mask_param is not None
+            else None
+        )
 
     def forward(self, spec: torch.Tensor) -> torch.Tensor:
-        """Apply time and frequency masking to the spectrogram."""
         if self.time_mask:
-            spec = self.time_mask(spec)  
+            spec = self.time_mask(spec)
         if self.freq_mask:
-            spec = self.freq_mask(spec) 
+            spec = self.freq_mask(spec)
         return spec
-    
 
-# ====== Adjusters =======
 
 class TrimAdjuster(Adjuster):
-    """Adjuster that trims spectrograms to a target shape."""
+    """Crop spectrograms to a fixed ``(mel, frame)`` target shape."""
+
     def __init__(self, audio_preprocessor_config: AudioPreprocessorConfig) -> None:
         super().__init__()
         self.target_shape = audio_preprocessor_config.max_spec_shapes
 
     def forward(self, spec: torch.Tensor) -> torch.Tensor:
-        """Trim spectrogram to target shape."""
-        spec = spec[:, :, :self.target_shape[0], :self.target_shape[1]]
-        return spec
+        return spec[:, :, : self.target_shape[0], : self.target_shape[1]]
 
 
-# ======= Pipelines =======
+# ---------------------------------------------------------------------------
+# Pipeline and Lightning DataModule
+# ---------------------------------------------------------------------------
+
 
 class DataPipeline(nn.Module):
-    """Pipeline to process audio data through steps:
-    - Preprocessing (e.g., spectrogram computation)
-    - Augmentation (e.g., time/frequency masking)
-    - Scaling (e.g., converting to dB or log scale)
-    - Normalization (e.g., standard or min-max normalization)
-    - Adjustment (e.g., trimming to target shape)
+    """Composable audio preprocessing pipeline.
+
+    The pipeline runs, in order: spectrogram computation, augmentation
+    (only on the noisy branch), scale conversion (e.g. amplitude -> dB),
+    normalisation and shape adjustment. Every stage is optional, allowing
+    the same class to be reused at inference time with a subset of steps.
     """
+
     def __init__(
-            self,
-            preprocessor: SpectrogramProcessor = None,
-            augmentor: AudioAugmentor = None,
-            scale_converter: Scaler | None = None,
-            scaler: Normalizer | None = None,
-            adjuster: Adjuster | None = None
+        self,
+        preprocessor: SpectrogramProcessor | None = None,
+        augmentor: AudioAugmentor | None = None,
+        scale_converter: Scaler | None = None,
+        scaler: Normalizer | None = None,
+        adjuster: Adjuster | None = None,
     ) -> None:
         super().__init__()
         self.preprocessor = preprocessor
@@ -337,41 +364,37 @@ class DataPipeline(nn.Module):
         self.scaler = scaler
         self.adjuster = adjuster
 
-    def forward(self, x: torch.Tensor, y: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Forward pass through the training pipeline. Returns pair of input and target data"""
+    def forward(
+        self, x: torch.Tensor, y: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run the pipeline on a paired ``(noisy, clean)`` batch."""
         if self.preprocessor:
             x = self.preprocessor(x)
             y = self.preprocessor(y)
-        
         if self.augmentor:
             x = self.augmentor(x)
-
         if self.scale_converter:
             x = self.scale_converter(x)
             y = self.scale_converter(y)
-        
         if self.scaler:
-            x = self.scaler(x)        
+            x = self.scaler(x)
             y = self.scaler(y)
-
         if self.adjuster:
             x = self.adjuster(x)
             y = self.adjuster(y)
-
         return x, y
 
 
-# ======= DataModule =======
-
 class AudioDataModule(pl.LightningDataModule):
-    """DataModule for audio mixing dataset."""
+    """PyTorch Lightning DataModule wrapping two ``AudioLoader`` instances."""
+
     def __init__(
-            self, 
-            train_ds: AudioLoader,
-            val_ds: AudioLoader,
-            batch_size: int = 32, 
-            num_workers: int = 4
-        ) -> None:
+        self,
+        train_ds: AudioLoader,
+        val_ds: AudioLoader,
+        batch_size: int = 32,
+        num_workers: int = 4,
+    ) -> None:
         super().__init__()
         self.train_ds = train_ds
         self.val_ds = val_ds
@@ -379,27 +402,25 @@ class AudioDataModule(pl.LightningDataModule):
         self.num_workers = num_workers
 
     def train_dataloader(self) -> DataLoader:
-        """Training dataloader."""
         return DataLoader(
-            self.train_ds, 
-            batch_size=self.batch_size, 
+            self.train_ds,
+            batch_size=self.batch_size,
             num_workers=self.num_workers,
             pin_memory=True,
-            persistent_workers=True if self.num_workers > 0 else False,
+            persistent_workers=self.num_workers > 0,
             prefetch_factor=16 if self.num_workers > 0 else None,
             drop_last=True,
-            shuffle=False
+            shuffle=False,
         )
 
     def val_dataloader(self) -> DataLoader:
-        """Validation dataloader."""
         return DataLoader(
-            self.val_ds, 
-            batch_size=self.batch_size, 
+            self.val_ds,
+            batch_size=self.batch_size,
             num_workers=max(4, self.num_workers),
             pin_memory=True,
-            persistent_workers=True if self.num_workers > 0 else False,
+            persistent_workers=self.num_workers > 0,
             prefetch_factor=16 if self.num_workers > 0 else None,
             drop_last=False,
-            shuffle=False
+            shuffle=False,
         )

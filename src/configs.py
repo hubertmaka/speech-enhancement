@@ -1,9 +1,19 @@
+"""Configuration dataclasses used across the audio enhancement pipeline.
+
+Each dataclass is a plain configuration container consumed by dataset,
+preprocessing, and training utilities. Groupings mirror the stages of the
+pipeline: dataset mixing, spectrogram preprocessing, normalisation,
+augmentation, and training strategies.
+"""
+
 from dataclasses import dataclass
 from typing import Literal
 
 
 @dataclass
 class MixingAudioDatasetConfig:
+    """Runtime parameters for on-the-fly noisy/clean audio mixing."""
+
     sample_rate: int
     segment_sec: float
     overlap: float
@@ -14,6 +24,8 @@ class MixingAudioDatasetConfig:
 
 @dataclass
 class AudioPreprocessorConfig:
+    """Parameters for STFT / mel-spectrogram computation and target shape."""
+
     sample_rate: int
     n_fft: int
     window_length: int
@@ -29,6 +41,8 @@ class AudioPreprocessorConfig:
 
 @dataclass
 class NormalizerConfig:
+    """Fixed dB-range normalisation parameters."""
+
     min_db: float = -80.0
     max_db: float = 0.0
     scale_type: Literal["-1_1", "0_1"] = "-1_1"
@@ -37,13 +51,17 @@ class NormalizerConfig:
 
 
 @dataclass
-class AudioAugumentorConfig:
+class AudioAugmentorConfig:
+    """Spectrogram augmentation parameters (SpecAugment-style masking)."""
+
     time_mask_secs: float
-    freq_mask_bins: int
+    freq_mask_bins: int | None = None
 
 
 @dataclass
-class MelMelReGANTrainConfig:
+class MelReGANTrainConfig:
+    """Training hyperparameters for the MelReGAN model."""
+
     batch_size: int
     num_workers: int
     max_epochs: int
@@ -61,6 +79,8 @@ class MelMelReGANTrainConfig:
 
 @dataclass
 class Pix2PixTrainConfig:
+    """Training hyperparameters for the Pix2Pix baseline."""
+
     batch_size: int
     num_workers: int
     max_epochs: int
@@ -70,6 +90,8 @@ class Pix2PixTrainConfig:
 
 @dataclass
 class LinearMelReGANTrainConfig:
+    """Training hyperparameters for the linear (STFT) MelReGAN variant."""
+
     batch_size: int
     num_workers: int
     max_epochs: int
@@ -80,3 +102,9 @@ class LinearMelReGANTrainConfig:
     g_filters: int
     d_filters: int
     d_input_channels: int
+
+
+# Backward-compatible aliases for the previous names kept for a smooth
+# transition; new code should prefer the corrected names above.
+AudioAugumentorConfig = AudioAugmentorConfig
+MelMelReGANTrainConfig = MelReGANTrainConfig

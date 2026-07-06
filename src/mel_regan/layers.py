@@ -1,3 +1,7 @@
+"""Convolutional building blocks used by the MelReGAN generator and discriminator."""
+
+from __future__ import annotations
+
 import math
 
 import torch
@@ -7,56 +11,62 @@ from torch.nn.utils import spectral_norm
 
 
 class ConvEncoderBlock(nn.Module):
-    """ Convolutional Encoder block: convolutional -> instance norm -> leakyrelu""" 
+    """Reflection-padded conv encoder block: Conv -> InstanceNorm -> LeakyReLU."""
+
     def __init__(
-            self, 
-            in_channels: int, 
-            out_channels: int, 
-            kernel_size: int = 4, 
-            stride: int = 2, 
-            use_norm: bool = True,
-            use_activation: bool = True
-        ) -> None:
+        self,
+        in_channels: int,
+        out_channels: int,
+        kernel_size: int = 4,
+        stride: int = 2,
+        use_norm: bool = True,
+        use_activation: bool = True,
+    ) -> None:
         super().__init__()
         padding = (kernel_size - stride) // 2
 
         self.padding = nn.ReflectionPad2d(padding)
-        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size, stride, bias=False if use_norm else True)
-        self.norm = nn.InstanceNorm2d(out_channels, affine=True) if use_norm else nn.Identity()
+        self.conv = nn.Conv2d(
+            in_channels, out_channels, kernel_size, stride, bias=not use_norm
+        )
+        self.norm = (
+            nn.InstanceNorm2d(out_channels, affine=True) if use_norm else nn.Identity()
+        )
         self.lrelu = nn.LeakyReLU(0.2, inplace=True) if use_activation else nn.Identity()
-    
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass through the encoder block."""
         x = self.padding(x)
         x = self.conv(x)
         x = self.norm(x)
         x = self.lrelu(x)
         return x
-    
+
 
 class ConvDecoderBlock(nn.Module):
-    """Convolutional Decoder block: upsample -> conv -> instance norm -> leakyrelu -> (optional dropout)"""
+    """Nearest-neighbour upsampling followed by Conv -> InstanceNorm -> LeakyReLU."""
+
     def __init__(
-            self, 
-            in_channels: int, 
-            out_channels: int, 
-            kernel_size: int = 3, 
-            dropout: float = 0.0,
-            use_norm: bool = True,
-            use_activation: bool = True
-        ) -> None:
+        self,
+        in_channels: int,
+        out_channels: int,
+        kernel_size: int = 3,
+        dropout: float = 0.0,
+        use_norm: bool = True,
+        use_activation: bool = True,
+    ) -> None:
         super().__init__()
         padding = (kernel_size - 1) // 2
 
-        self.upsample = nn.Upsample(scale_factor=2, mode='nearest')
+        self.upsample = nn.Upsample(scale_factor=2, mode="nearest")
         self.padding = nn.ReflectionPad2d(padding)
-        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size, bias=False if use_norm else True)
-        self.norm = nn.InstanceNorm2d(out_channels, affine=True) if use_norm else nn.Identity()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size, bias=not use_norm)
+        self.norm = (
+            nn.InstanceNorm2d(out_channels, affine=True) if use_norm else nn.Identity()
+        )
         self.lrelu = nn.LeakyReLU(0.2, inplace=True) if use_activation else nn.Identity()
         self.dropout = nn.Dropout2d(dropout) if dropout > 0 else nn.Identity()
-    
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass through the decoder block."""
         x = self.upsample(x)
         x = self.padding(x)
         x = self.conv(x)
@@ -67,47 +77,51 @@ class ConvDecoderBlock(nn.Module):
 
 
 class SpectralAttention(nn.Module):
-    """Simple attention mechanism that applies separate attention along frequency and time dimensions."""
-    def __init__(self, channels: int, reduction: int = 8):
+    """Frequency- and time-wise channel attention with learnable scaling."""
+
+    def __init__(self, channels: int, reduction: int = 8) -> None:
         super().__init__()
+        inner = max(1, channels // reduction)
         self.freq_attention = nn.Sequential(
             nn.AdaptiveAvgPool2d((None, 1)),
-            nn.Conv2d(channels, max(1, channels // reduction), kernel_size=1),
+            nn.Conv2d(channels, inner, kernel_size=1),
             nn.ReLU(inplace=True),
-            nn.Conv2d(max(1, channels // reduction), channels, kernel_size=1),
-            nn.Sigmoid()
+            nn.Conv2d(inner, channels, kernel_size=1),
+            nn.Sigmoid(),
         )
         self.time_attention = nn.Sequential(
             nn.AdaptiveAvgPool2d((1, None)),
-            nn.Conv2d(channels, max(1, channels // reduction), kernel_size=1),
+            nn.Conv2d(channels, inner, kernel_size=1),
             nn.ReLU(inplace=True),
-            nn.Conv2d(max(1, channels // reduction), channels, kernel_size=1),
-            nn.Sigmoid()
+            nn.Conv2d(inner, channels, kernel_size=1),
+            nn.Sigmoid(),
         )
         self.alpha = nn.Parameter(torch.ones(1))
         self.beta = nn.Parameter(torch.ones(1))
-    
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         freq_att = self.freq_attention(x)
         time_att = self.time_attention(x)
         return x * (self.alpha * freq_att) * (self.beta * time_att)
 
+
 class AttentionGate(nn.Module):
-    """Attention Gate for U-Net skip connections. Computes attention weights based on the decoder's current state and the encoder's skip connection."""
-    def __init__(self, F_g: int, F_l: int, F_int: int):
+    """Attention gate that filters skip-connection features by the decoder signal."""
+
+    def __init__(self, F_g: int, F_l: int, F_int: int) -> None:
         super().__init__()
         self.W_g = nn.Sequential(
             nn.Conv2d(F_g, F_int, kernel_size=1, stride=1, padding=0, bias=True),
-            nn.InstanceNorm2d(F_int, affine=True)
+            nn.InstanceNorm2d(F_int, affine=True),
         )
         self.W_x = nn.Sequential(
             nn.Conv2d(F_l, F_int, kernel_size=1, stride=1, padding=0, bias=True),
-            nn.InstanceNorm2d(F_int, affine=True)
+            nn.InstanceNorm2d(F_int, affine=True),
         )
         self.psi = nn.Sequential(
             nn.Conv2d(F_int, 1, kernel_size=1, stride=1, padding=0, bias=True),
             nn.InstanceNorm2d(1, affine=True),
-            nn.Sigmoid()
+            nn.Sigmoid(),
         )
         self.relu = nn.ReLU(inplace=True)
 
@@ -119,17 +133,10 @@ class AttentionGate(nn.Module):
         return x * psi
 
 
-
 class DilatedResBlock(nn.Module):
-    """Dilated Residual Block with dilation for larger receptive field.
-    Schema: ReflectionPad -> Conv(dilated) -> InstanceNorm -> LeakyReLU -> Conv(1x1) -> InstanceNorm -> Add & Activation
-    """
-    def __init__(
-            self, 
-            channels: int,
-            kernel_size: int = 3,
-            dilation: int = 2,
-            ) -> None:
+    """Dilated residual block for enlarging the receptive field in the bottleneck."""
+
+    def __init__(self, channels: int, kernel_size: int = 3, dilation: int = 2) -> None:
         super().__init__()
         self.residual_block = nn.Sequential(
             nn.ReflectionPad2d(dilation),
@@ -142,20 +149,25 @@ class DilatedResBlock(nn.Module):
         self.activation = nn.LeakyReLU(0.2, inplace=True)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass through the dilated residual block."""
         return self.activation(x + self.residual_block(x))
 
 
 class BasicResBlock(nn.Module):
-    """Basic Residual Block without dilation."""
-    def __init__(self, channels: int, kernel_size: int = 3, padding: int = 1, use_norm: bool = True):
+    """Two-conv residual block that preserves channels and spatial resolution."""
+
+    def __init__(
+        self,
+        channels: int,
+        kernel_size: int = 3,
+        padding: int = 1,
+        use_norm: bool = True,
+    ) -> None:
         super().__init__()
         self.block = nn.Sequential(
             nn.ReflectionPad2d(padding),
             nn.Conv2d(channels, channels, kernel_size=kernel_size, bias=False),
             nn.InstanceNorm2d(channels, affine=True) if use_norm else nn.Identity(),
             nn.LeakyReLU(0.2, inplace=True),
-            
             nn.ReflectionPad2d(padding),
             nn.Conv2d(channels, channels, kernel_size=kernel_size, bias=False),
             nn.InstanceNorm2d(channels, affine=True) if use_norm else nn.Identity(),
@@ -167,34 +179,45 @@ class BasicResBlock(nn.Module):
 
 
 class ResidualEncoderBlock(nn.Module):
-    """Encoder block that outputs both the skip connection and the downsampled output for the next layer."""
+    """Encoder stage: 1x1 channel adjust -> two BasicResBlocks -> strided downsample."""
+
     def __init__(
-            self, 
-            in_channels: int, 
-            out_channels: int,
-            kernel_size: int = 3,
-            padding: int = 1,
-            stride: int = 2,
-            use_norm: bool = True
-        ) -> None:
+        self,
+        in_channels: int,
+        out_channels: int,
+        kernel_size: int = 3,
+        padding: int = 1,
+        stride: int = 2,
+        use_norm: bool = True,
+    ) -> None:
         super().__init__()
-        
-        self.channel_adj = nn.Sequential(
-            nn.Conv2d(in_channels, out_channels, kernel_size=1, bias=False),
-            nn.InstanceNorm2d(out_channels, affine=True) if use_norm else nn.Identity(),
-            nn.LeakyReLU(0.2, inplace=True)
-        ) if in_channels != out_channels else nn.Identity()
+
+        self.channel_adj = (
+            nn.Sequential(
+                nn.Conv2d(in_channels, out_channels, kernel_size=1, bias=False),
+                nn.InstanceNorm2d(out_channels, affine=True) if use_norm else nn.Identity(),
+                nn.LeakyReLU(0.2, inplace=True),
+            )
+            if in_channels != out_channels
+            else nn.Identity()
+        )
 
         self.res_blocks = nn.Sequential(
             BasicResBlock(out_channels, kernel_size, padding, use_norm),
-            BasicResBlock(out_channels, kernel_size, padding, use_norm)
+            BasicResBlock(out_channels, kernel_size, padding, use_norm),
         )
-        
+
         self.downsample = nn.Sequential(
             nn.ReflectionPad2d(padding),
-            nn.Conv2d(out_channels, out_channels, kernel_size=kernel_size, stride=stride, bias=False),
+            nn.Conv2d(
+                out_channels,
+                out_channels,
+                kernel_size=kernel_size,
+                stride=stride,
+                bias=False,
+            ),
             nn.InstanceNorm2d(out_channels, affine=True) if use_norm else nn.Identity(),
-            nn.LeakyReLU(0.2, inplace=True)
+            nn.LeakyReLU(0.2, inplace=True),
         )
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -205,31 +228,30 @@ class ResidualEncoderBlock(nn.Module):
 
 
 class ResidualDecoderBlock(nn.Module):
-    """Decoder block that performs upsampling and outputs the result for the next layer."""
+    """Decoder stage: upsample -> channel reduce -> two BasicResBlocks -> dropout."""
+
     def __init__(
-            self, 
-            in_channels: int, 
-            out_channels: int, 
-            kernel_size: int = 3,
-            padding: int = 1,
-            dropout: float = 0.0,
-            use_norm: bool = True
-        ) -> None:
+        self,
+        in_channels: int,
+        out_channels: int,
+        kernel_size: int = 3,
+        padding: int = 1,
+        dropout: float = 0.0,
+        use_norm: bool = True,
+    ) -> None:
         super().__init__()
-        
-        self.upsample = nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False)
+
+        self.upsample = nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False)
         self.reduce = nn.Sequential(
             nn.ReflectionPad2d(padding),
             nn.Conv2d(in_channels, out_channels, kernel_size=kernel_size, bias=False),
             nn.InstanceNorm2d(out_channels, affine=True) if use_norm else nn.Identity(),
-            nn.LeakyReLU(0.2, inplace=True)
+            nn.LeakyReLU(0.2, inplace=True),
         )
-        
         self.res_blocks = nn.Sequential(
             BasicResBlock(out_channels, kernel_size, padding, use_norm),
-            BasicResBlock(out_channels, kernel_size, padding, use_norm)
+            BasicResBlock(out_channels, kernel_size, padding, use_norm),
         )
-        
         self.dropout = nn.Dropout2d(dropout) if dropout > 0 else nn.Identity()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -239,63 +261,151 @@ class ResidualDecoderBlock(nn.Module):
         x = self.dropout(x)
         return x
 
+
 class PatchBlock(nn.Module):
-    """Basic block for PatchGAN discriminator: conv -> instance norm -> leakyrelu"""
-    def __init__(self, in_channels: int, out_channels: int, kernel_size=4, stride=2, padding=1, use_norm=True):
+    """Spectral-normalised PatchGAN block: Conv (stride) -> InstanceNorm -> LeakyReLU."""
+
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        kernel_size: int = 4,
+        stride: int = 2,
+        padding: int = 1,
+        use_norm: bool = True,
+    ) -> None:
         super().__init__()
-        self.conv = spectral_norm(nn.Conv2d(in_channels, out_channels, kernel_size, stride, padding, bias=not use_norm))
+        self.conv = spectral_norm(
+            nn.Conv2d(
+                in_channels,
+                out_channels,
+                kernel_size,
+                stride,
+                padding,
+                bias=not use_norm,
+            )
+        )
         self.norm = nn.InstanceNorm2d(out_channels, affine=True) if use_norm else nn.Identity()
         self.activation = nn.LeakyReLU(0.2, inplace=True)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.activation(self.norm(self.conv(x)))
-    
+
 
 class BigGANResBlock(nn.Module):
-    """Residual block inspired by BigGAN, with optional upsampling or downsampling and dilation for larger receptive field."""
-    def __init__(self, in_channels: int, out_channels: int, resample: str = None, dilation: int = 1):
+    """BigGAN-style residual block with instance normalisation.
+
+    Supports optional up-/down-sampling (via resize-then-conv to reduce
+    aliasing) and dilated convolutions in the bottleneck.
+    """
+
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        resample: str | None = None,
+        dilation: int = 1,
+        kernel_size: int = 3,
+    ) -> None:
         super().__init__()
-        self.resample = resample 
-        
+        self.resample = resample
+
         self.norm1 = nn.InstanceNorm2d(in_channels, affine=True)
-        self.act1 = nn.SiLU(inplace=True) 
-        
+        self.act1 = nn.SiLU(inplace=True)
         self.pad1 = nn.ReflectionPad2d(dilation)
-        self.conv1 = nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=0, dilation=dilation, bias=False)
-        
+        self.conv1 = nn.Conv2d(
+            in_channels,
+            out_channels,
+            kernel_size=kernel_size,
+            padding=0,
+            dilation=dilation,
+            bias=False,
+        )
+
         self.norm2 = nn.InstanceNorm2d(out_channels, affine=True)
         self.act2 = nn.SiLU(inplace=True)
-        
         self.pad2 = nn.ReflectionPad2d(dilation)
-        self.conv2 = nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=0, dilation=dilation, bias=False)
+        self.conv2 = nn.Conv2d(
+            out_channels,
+            out_channels,
+            kernel_size=kernel_size,
+            padding=0,
+            dilation=dilation,
+            bias=False,
+        )
 
         self.skip_conv = nn.Identity()
         if in_channels != out_channels or resample is not None:
             self.skip_conv = nn.Conv2d(in_channels, out_channels, kernel_size=1, bias=False)
 
     def _apply_resample(self, x: torch.Tensor) -> torch.Tensor:
-        if self.resample == 'up':
-            x = F.interpolate(x, scale_factor=2.0, mode='nearest')
-        elif self.resample == 'down':
-            x = F.avg_pool2d(x, kernel_size=2, stride=2)
+        if self.resample == "up":
+            return F.interpolate(x, scale_factor=2.0, mode="nearest")
+        if self.resample == "down":
+            return F.avg_pool2d(x, kernel_size=2, stride=2)
         return x
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h = self.norm1(x)
         h = self.act1(h)
         h = self._apply_resample(h)
-            
         h = self.pad1(h)
         h = self.conv1(h)
-        
+
         h = self.norm2(h)
         h = self.act2(h)
-        
         h = self.pad2(h)
         h = self.conv2(h)
 
         s = self._apply_resample(x)
         s = self.skip_conv(s)
+        return (h + s) / math.sqrt(2.0)
 
-        out = (h + s) / math.sqrt(2.0)
-        return out
+
+class DiscResBlock(nn.Module):
+    """PatchGAN residual block used inside :class:`MelReGANDiscriminator`.
+
+    Applies pre-activation norm -> LeakyReLU -> spectrally-normalised conv
+    twice, followed by optional 2x2 average pooling. The skip branch mirrors
+    the downsampling so shapes stay aligned.
+    """
+
+    def __init__(self, in_channels: int, out_channels: int, downsample: bool = False) -> None:
+        super().__init__()
+        self.downsample = downsample
+
+        self.norm1 = nn.InstanceNorm2d(in_channels, affine=True)
+        self.act1 = nn.LeakyReLU(0.2, inplace=True)
+        self.conv1 = spectral_norm(
+            nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1, bias=False)
+        )
+
+        self.norm2 = nn.InstanceNorm2d(out_channels, affine=True)
+        self.act2 = nn.LeakyReLU(0.2, inplace=True)
+        self.conv2 = spectral_norm(
+            nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1, bias=False)
+        )
+
+        self.skip_conv = nn.Identity()
+        if in_channels != out_channels or downsample:
+            self.skip_conv = spectral_norm(
+                nn.Conv2d(in_channels, out_channels, kernel_size=1, bias=False)
+            )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.norm1(x)
+        h = self.act1(h)
+        h = self.conv1(h)
+
+        h = self.norm2(h)
+        h = self.act2(h)
+        h = self.conv2(h)
+
+        if self.downsample:
+            h = F.avg_pool2d(h, kernel_size=2, stride=2)
+
+        s = self.skip_conv(x)
+        if self.downsample:
+            s = F.avg_pool2d(s, kernel_size=2, stride=2)
+
+        return (h + s) / math.sqrt(2.0)
