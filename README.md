@@ -230,34 +230,29 @@ internet connection.
 bash scripts/enhance.sh recordings/noisy.wav
 
 # Single file with an explicit output path and spectrogram figures
-OUTPUT=clean.wav SPECTROGRAMS=1 bash scripts/enhance.sh recordings/noisy.wav
+bash scripts/enhance.sh recordings/noisy.wav --output clean.wav --spectrograms
 
 # Whole directory, spectrograms including the clean reference
-OUTPUT=enhanced/ SPECTROGRAMS=1 CLEAN=data/clean \
-    bash scripts/enhance.sh data/noisy
+bash scripts/enhance.sh data/noisy --output enhanced/ \
+    --spectrograms --clean data/clean
 
-# Force CPU and pass extra CLI flags straight through
-DEVICE=cpu bash scripts/enhance.sh data/noisy --skip-existing
+# Force CPU and skip files that are already enhanced
+bash scripts/enhance.sh data/noisy --device cpu --skip-existing
+
+# Full option list (wrapper options + the Python CLI options below)
+bash scripts/enhance.sh --help
 ```
 
-The wrapper picks an interpreter automatically: `uv run python` when `uv` is
-on `PATH`, otherwise `.venv/bin/python`, otherwise `python3`. Override with
-`RUNNER=uv|python` or `PYTHON_BIN=/path/to/python`.
+The wrapper takes the **same arguments** as the Python CLI (see
+[Command-line options](#command-line-options)) and forwards them verbatim; it
+only consumes the two options below. It picks an interpreter automatically:
+`uv run python` when `uv` is on `PATH`, otherwise `.venv/bin/python`,
+otherwise `python3`.
 
-| Variable       | Description                                              | Default                                   |
-| -------------- | -------------------------------------------------------- | ----------------------------------------- |
-| `OUTPUT`       | Output file (single input) or output directory.          | `<stem>_enhanced.wav` / `<dir>_enhanced/` |
-| `CKPT`         | Generator checkpoint.                                    | `checkpoints/melregan/generator.pt`       |
-| `DEVICE`       | `auto`, `cpu`, `cuda`, `cuda:0`, `mps`.                  | `auto`                                    |
-| `SPECTROGRAMS` | Set to `1` to render spectrogram PNGs.                   | `0`                                       |
-| `SPEC_DIR`     | Directory for the PNG figures.                           | `<output-dir>/spectrograms`               |
-| `CLEAN`        | Clean reference file or directory (spectrograms only).   | (none)                                    |
-| `SEG_BATCH`    | Segments per generator forward pass.                     | `8`                                       |
-| `SEGMENT_SEC`  | Segment length in seconds.                               | `2.096`                                   |
-| `OVERLAP_SEC`  | Overlap between consecutive segments, in seconds.        | `0.384`                                   |
-| `G_FILTERS`    | Generator base filter count (must match the checkpoint). | `128`                                     |
-| `RUNNER`       | `auto`, `uv`, or `python`.                               | `auto`                                    |
-| `PYTHON_BIN`   | Explicit interpreter path (implies `RUNNER=python`).     | (none)                                    |
+| Wrapper option      | Description                                               | Default |
+| ------------------- | --------------------------------------------------------- | ------- |
+| `--runner VALUE`    | How to launch the interpreter: `auto`, `uv`, or `python`. | `auto`  |
+| `--python-bin PATH` | Explicit interpreter (implies `--runner python`).         | (none)  |
 
 ### Plain Python
 
@@ -315,9 +310,9 @@ uv run python -m src.mel_regan.enhance data/noisy -o enhanced/ \
 
 ### Spectrograms
 
-With `--spectrograms` (or `SPECTROGRAMS=1`), every processed file also gets a
+With `--spectrograms`, every processed file also gets a
 PNG with stacked log-mel spectrograms: **noisy** input, **enhanced** output,
-and — when a reference is supplied via `--clean` / `CLEAN` — the **clean**
+and — when a reference is supplied via `--clean` — the **clean**
 target. All panels share the `[-80 dB, 0 dB]` colour scale, so brightness is
 directly comparable between rows. The figures are computed with the same mel
 front-end the model was trained on, so they show exactly what the generator

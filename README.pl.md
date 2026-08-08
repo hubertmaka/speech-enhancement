@@ -233,34 +233,29 @@ wymaga połączenia z internetem.
 bash scripts/enhance.sh recordings/noisy.wav
 
 # Pojedynczy plik z jawną ścieżką wyjściową i rysunkami spektrogramów
-OUTPUT=clean.wav SPECTROGRAMS=1 bash scripts/enhance.sh recordings/noisy.wav
+bash scripts/enhance.sh recordings/noisy.wav --output clean.wav --spectrograms
 
 # Cały katalog, spektrogramy wraz z referencją czystą
-OUTPUT=enhanced/ SPECTROGRAMS=1 CLEAN=data/clean \
-    bash scripts/enhance.sh data/noisy
+bash scripts/enhance.sh data/noisy --output enhanced/ \
+    --spectrograms --clean data/clean
 
-# Wymuszenie CPU i przekazanie dodatkowych flag prosto do CLI
-DEVICE=cpu bash scripts/enhance.sh data/noisy --skip-existing
+# Wymuszenie CPU i pominięcie plików już oczyszczonych
+bash scripts/enhance.sh data/noisy --device cpu --skip-existing
+
+# Pełna lista opcji (opcje nakładki + opcje CLI opisane niżej)
+bash scripts/enhance.sh --help
 ```
 
-Nakładka sama dobiera interpreter: `uv run python`, gdy `uv` jest dostępne w
-`PATH`, w przeciwnym razie `.venv/bin/python`, a na końcu `python3`. Można to
-nadpisać zmiennymi `RUNNER=uv|python` lub `PYTHON_BIN=/ścieżka/do/pythona`.
+Nakładka przyjmuje **te same argumenty** co CLI Pythona (zobacz
+[Opcje wiersza poleceń](#opcje-wiersza-poleceń)) i przekazuje je bez zmian;
+sama obsługuje wyłącznie dwie poniższe opcje. Interpreter dobiera
+automatycznie: `uv run python`, gdy `uv` jest dostępne w `PATH`, w przeciwnym
+razie `.venv/bin/python`, a na końcu `python3`.
 
-| Zmienna        | Opis                                                                | Domyślnie                                 |
-| -------------- | ------------------------------------------------------------------- | ----------------------------------------- |
-| `OUTPUT`       | Plik wyjściowy (dla pliku wejściowego) lub katalog wyjściowy.       | `<stem>_enhanced.wav` / `<dir>_enhanced/` |
-| `CKPT`         | Checkpoint generatora.                                              | `checkpoints/melregan/generator.pt`       |
-| `DEVICE`       | `auto`, `cpu`, `cuda`, `cuda:0`, `mps`.                             | `auto`                                    |
-| `SPECTROGRAMS` | Ustaw `1`, aby wygenerować pliki PNG ze spektrogramami.             | `0`                                       |
-| `SPEC_DIR`     | Katalog na rysunki PNG.                                             | `<katalog-wyjściowy>/spectrograms`        |
-| `CLEAN`        | Plik lub katalog z referencją czystą (tylko dla spektrogramów).     | (brak)                                    |
-| `SEG_BATCH`    | Liczba segmentów przetwarzanych jednocześnie przez generator.       | `8`                                       |
-| `SEGMENT_SEC`  | Długość segmentu w sekundach.                                       | `2.096`                                   |
-| `OVERLAP_SEC`  | Zakładka między kolejnymi segmentami, w sekundach.                  | `0.384`                                   |
-| `G_FILTERS`    | Bazowa liczba filtrów generatora (musi zgadzać się z checkpointem). | `128`                                     |
-| `RUNNER`       | `auto`, `uv` lub `python`.                                          | `auto`                                    |
-| `PYTHON_BIN`   | Jawna ścieżka do interpretera (implikuje `RUNNER=python`).          | (brak)                                    |
+| Opcja nakładki         | Opis                                                          | Domyślnie |
+| ---------------------- | ------------------------------------------------------------- | --------- |
+| `--runner WARTOŚĆ`     | Sposób uruchomienia interpretera: `auto`, `uv` albo `python`. | `auto`    |
+| `--python-bin ŚCIEŻKA` | Jawna ścieżka do interpretera (implikuje `--runner python`).  | (brak)    |
 
 ### Czysty Python
 
@@ -318,10 +313,10 @@ uv run python -m src.mel_regan.enhance data/noisy -o enhanced/ \
 
 ### Spektrogramy
 
-Przy `--spectrograms` (lub `SPECTROGRAMS=1`) dla każdego przetworzonego pliku
+Przy `--spectrograms` dla każdego przetworzonego pliku
 powstaje dodatkowo plik PNG z ułożonymi jeden pod drugim spektrogramami
 log-melowymi: sygnał **zaszumiony** (wejście), sygnał **oczyszczony**
-(wyjście) oraz -- jeżeli podano referencję przez `--clean` / `CLEAN` --
+(wyjście) oraz -- jeżeli podano referencję przez `--clean` --
 sygnał **czysty** (cel). Wszystkie panele mają wspólną skalę barw
 `[-80 dB, 0 dB]`, więc jasność jest bezpośrednio porównywalna między
 wierszami. Rysunki liczone są tym samym frontendem melowym, na którym
