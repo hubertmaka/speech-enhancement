@@ -85,6 +85,18 @@ class MelReGANTrainConfig:
 
 
 @dataclass
+class MelReGANInferenceConfig:
+    """Parameters controlling segmented inference over full-length audio."""
+
+    segment_sec: float = 2.096
+    overlap_sec: float = 0.384
+    g_filters: int = 128
+    segment_batch_size: int = 8
+    hifigan_source: str = "speechbrain/tts-hifigan-libritts-16kHz"
+    hifigan_savedir: str = "pretrained_models/speechbrain-hifigan-16k"
+
+
+@dataclass
 class Pix2PixTrainConfig:
     """Training hyperparameters for the Pix2Pix baseline."""
 

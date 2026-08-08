@@ -1,5 +1,7 @@
 # Speech Enhancement with Deep Generative Models
 
+**English** | [Polski](README.pl.md)
+
 Reference implementation of the master's thesis
 
 > **Application of deep generative models for clean speech reconstruction in
@@ -11,6 +13,20 @@ The repository contains the training and evaluation code for **MelReGAN**,
 a conditional generative adversarial network that reconstructs clean
 log-mel spectrograms from noisy speech and pairs them with the pretrained
 HiFi-GAN vocoder to synthesise the final waveform.
+
+## Related repository
+
+The full evaluation suite used in the thesis lives in a separate repository:
+
+**<https://github.com/hubertmaka/speech-enhancement-evaluations>**
+
+It contains the inference drivers for the seven baseline models (CDiffuSE,
+CleanUNet, Conv-TasNet, HiFi-GAN, MetricGAN+, RVAE, SGMSE+), the metric
+scripts (PESQ / STOI / ESTOI / SI-SDR / DNSMOS / SQUIM / WER), the result
+aggregation, and the scripts that produce every thesis table and figure.
+
+**This** repository holds the model itself: the MelReGAN architecture, the
+training code, and the stand-alone enhancement CLI.
 
 ## Overview
 
@@ -59,9 +75,17 @@ speech-enhancement-ml/
 │   │   ├── files_utils.py   # EARS-WHAM filesystem helpers
 │   │   ├── utils.py         # Factory helpers (configs, trainer, callbacks, ...)
 │   │   ├── train.py         # CLI entry-point (python -m src.mel_regan.train)
+│   │   ├── inference.py     # Segmented full-length inference + checkpoint loading
+│   │   ├── enhance.py       # CLI entry-point (python -m src.mel_regan.enhance)
+│   │   ├── visualize.py     # Noisy / enhanced / clean spectrogram figures
 │   │   └── evaluate.py      # PESQ/STOI/ESTOI/SQUIM evaluation utilities
 │   ├── pix2pix/             # Pix2Pix baseline
 │   └── linear_bin2bin/      # Linear STFT baseline
+├── scripts/
+│   ├── enhance.py           # Runnable enhancement script (plain python / uv run)
+│   └── enhance.sh           # Bash wrapper around the same CLI
+├── checkpoints/
+│   └── melregan/generator.pt  # Released MelReGAN generator weights
 ├── train/
 │   ├── train_melregan.py    # Thin runnable wrapper around src.mel_regan.train
 │   └── train-notebook-v1.ipynb  # Original Kaggle training notebook
@@ -99,8 +123,8 @@ environment management.
 curl -LsSf https://astral.sh/uv/install.sh | sh
 
 # 2. Clone and enter the repository
-git clone https://github.com/<your-fork>/speech-enhancement-ml.git
-cd speech-enhancement-ml
+git clone https://github.com/hubertmaka/speech-enhancement.git
+cd speech-enhancement
 
 # 3. Create the virtual environment and install the locked dependencies
 uv sync
@@ -185,6 +209,144 @@ Artefacts produced during training:
 - **CSV metrics** -- `csv_logs/mel_MelReGAN/metrics.csv`.
 - **Spectrogram grids** -- `saved_spectrograms/version_N/epoch_XXX_grid.png`,
   one triple (noisy / generated / clean) per validation epoch.
+
+## Enhancing audio with the trained model
+
+The released generator weights ship with the repository at
+`checkpoints/melregan/generator.pt`, so denoising works out of the box. The
+same command handles a **single file** and a **whole directory**: pass a file
+to enhance just that file, or a directory to walk it recursively and mirror
+its structure into the output directory.
+
+The HiFi-GAN vocoder (`speechbrain/tts-hifigan-libritts-16kHz`, ~55 MB) is
+downloaded from the Hugging Face Hub on first use and cached in
+`pretrained_models/speechbrain-hifigan-16k/`, so the first run needs an
+internet connection.
+
+### Bash
+
+```bash
+# Single file -> writes noisy_enhanced.wav next to the input
+bash scripts/enhance.sh recordings/noisy.wav
+
+# Single file with an explicit output path and spectrogram figures
+OUTPUT=clean.wav SPECTROGRAMS=1 bash scripts/enhance.sh recordings/noisy.wav
+
+# Whole directory, spectrograms including the clean reference
+OUTPUT=enhanced/ SPECTROGRAMS=1 CLEAN=data/clean \
+    bash scripts/enhance.sh data/noisy
+
+# Force CPU and pass extra CLI flags straight through
+DEVICE=cpu bash scripts/enhance.sh data/noisy --skip-existing
+```
+
+The wrapper picks an interpreter automatically: `uv run python` when `uv` is
+on `PATH`, otherwise `.venv/bin/python`, otherwise `python3`. Override with
+`RUNNER=uv|python` or `PYTHON_BIN=/path/to/python`.
+
+| Variable       | Description                                              | Default                                   |
+| -------------- | -------------------------------------------------------- | ----------------------------------------- |
+| `OUTPUT`       | Output file (single input) or output directory.          | `<stem>_enhanced.wav` / `<dir>_enhanced/` |
+| `CKPT`         | Generator checkpoint.                                    | `checkpoints/melregan/generator.pt`       |
+| `DEVICE`       | `auto`, `cpu`, `cuda`, `cuda:0`, `mps`.                  | `auto`                                    |
+| `SPECTROGRAMS` | Set to `1` to render spectrogram PNGs.                   | `0`                                       |
+| `SPEC_DIR`     | Directory for the PNG figures.                           | `<output-dir>/spectrograms`               |
+| `CLEAN`        | Clean reference file or directory (spectrograms only).   | (none)                                    |
+| `SEG_BATCH`    | Segments per generator forward pass.                     | `8`                                       |
+| `SEGMENT_SEC`  | Segment length in seconds.                               | `2.096`                                   |
+| `OVERLAP_SEC`  | Overlap between consecutive segments, in seconds.        | `0.384`                                   |
+| `G_FILTERS`    | Generator base filter count (must match the checkpoint). | `128`                                     |
+| `RUNNER`       | `auto`, `uv`, or `python`.                               | `auto`                                    |
+| `PYTHON_BIN`   | Explicit interpreter path (implies `RUNNER=python`).     | (none)                                    |
+
+### Plain Python
+
+```bash
+source .venv/bin/activate
+
+# Single file
+python scripts/enhance.py recordings/noisy.wav -o clean.wav
+
+# Single file + spectrograms with a clean reference
+python scripts/enhance.py recordings/noisy.wav -o clean.wav \
+    --spectrograms --clean references/clean.wav
+
+# Whole directory (recursive), mirroring the input layout
+python scripts/enhance.py data/noisy -o enhanced/ --spectrograms --clean data/clean
+```
+
+Equivalently as a module, without the wrapper script:
+
+```bash
+python -m src.mel_regan.enhance data/noisy -o enhanced/ --spectrograms
+```
+
+### uv
+
+```bash
+uv run python scripts/enhance.py recordings/noisy.wav -o clean.wav --spectrograms
+
+uv run python -m src.mel_regan.enhance data/noisy -o enhanced/ \
+    --spectrograms --clean data/clean --device cuda
+```
+
+### Command-line options
+
+| Flag                   | Description                                                                       | Default                                     |
+| ---------------------- | --------------------------------------------------------------------------------- | ------------------------------------------- |
+| `input` (positional)   | Audio file or directory of audio files.                                           | (required)                                  |
+| `-o`, `--output`       | Output file (file input) or output directory.                                     | `<stem>_enhanced.wav` / `<dir>_enhanced/`   |
+| `-c`, `--checkpoint`   | Generator checkpoint.                                                             | `checkpoints/melregan/generator.pt`         |
+| `-d`, `--device`       | `auto`, `cpu`, `cuda`, `cuda:0`, `mps`. Falls back to CPU when unavailable.       | `auto`                                      |
+| `-s`, `--spectrograms` | Render one noisy / enhanced (/ clean) log-mel figure per processed file.          | off                                         |
+| `--spectrogram-dir`    | Where the PNG figures are written.                                                | `<output-dir>/spectrograms`                 |
+| `--clean`              | Clean reference: a file for file input, a mirrored directory for directory input. | (none)                                      |
+| `--spectrogram-dpi`    | Figure resolution.                                                                | `200`                                       |
+| `--extensions`         | Comma-separated audio extensions to pick up in directory mode.                    | `.wav,.flac,.ogg,.mp3,.aiff,.aif`           |
+| `--no-recursive`       | Do not descend into sub-directories.                                              | off                                         |
+| `--skip-existing`      | Leave already-enhanced outputs untouched instead of overwriting them.             | off                                         |
+| `--segment-sec`        | Segment length in seconds (must match the training window).                       | `2.096`                                     |
+| `--overlap-sec`        | Overlap between consecutive segments.                                             | `0.384`                                     |
+| `--segment-batch-size` | Segments pushed through the generator at once.                                    | `8`                                         |
+| `--g-filters`          | Generator base filter count (must match the checkpoint).                          | `128`                                       |
+| `--hifigan-source`     | SpeechBrain / Hugging Face source of the vocoder.                                 | `speechbrain/tts-hifigan-libritts-16kHz`    |
+| `--hifigan-savedir`    | Local cache directory for the vocoder.                                            | `pretrained_models/speechbrain-hifigan-16k` |
+| `-q`, `--quiet`        | Only print errors and the final summary.                                          | off                                         |
+
+### Spectrograms
+
+With `--spectrograms` (or `SPECTROGRAMS=1`), every processed file also gets a
+PNG with stacked log-mel spectrograms: **noisy** input, **enhanced** output,
+and — when a reference is supplied via `--clean` / `CLEAN` — the **clean**
+target. All panels share the `[-80 dB, 0 dB]` colour scale, so brightness is
+directly comparable between rows. The figures are computed with the same mel
+front-end the model was trained on, so they show exactly what the generator
+sees.
+
+In directory mode the clean counterpart of each file is looked up by its path
+relative to the input root (falling back to a same-stem search), so files
+without a reference simply get a two-panel figure.
+
+### How inference works
+
+The generator is trained on fixed 2.096 s windows, so full-length recordings
+are processed in overlapping segments:
+
+1. The input is read as mono `float32` and resampled to 16 kHz if needed.
+2. It is split into 2.096 s segments with a 0.384 s overlap, zero-padded at
+   the tail.
+3. Each segment is converted to a normalised dB-scale mel spectrogram and
+   passed through the generator (batched, `--segment-batch-size` at a time).
+4. The predicted spectrograms are crossfaded back together with an
+   equal-power (sine) window in the **linear** mel domain — the only domain
+   where a weighted sum is physically meaningful — which avoids the audible
+   level dip a linear ramp would leave at every segment boundary.
+5. The reassembled spectrogram is vocoded in a single HiFi-GAN pass and
+   trimmed back to the original length.
+
+Every file is reported with its duration, segment count, compute time and
+real-time factor; a failing file is logged and skipped rather than aborting
+the batch.
 
 ## Evaluation
 

@@ -233,10 +233,16 @@ class DBToLogScaler(Scaler):
         self.cfg = audio_preprocessor_config
         self.factor = 20.0 if self.cfg.spec_type == "amplitude" else 10.0
 
+    def db_to_linear(self, spec_db: torch.Tensor) -> torch.Tensor:
+        """Invert ``AmplitudeToDB``, returning a linear-magnitude spectrogram."""
+        return torch.pow(10.0, spec_db / self.factor)
+
+    def linear_to_log(self, spec_linear: torch.Tensor) -> torch.Tensor:
+        """Apply the clamped natural logarithm expected by HiFi-GAN."""
+        return torch.log(torch.clamp(spec_linear, min=1e-5))
+
     def forward(self, spec_db: torch.Tensor) -> torch.Tensor:
-        spec_linear = torch.pow(10.0, spec_db / self.factor)
-        spec_log = torch.log(torch.clamp(spec_linear, min=1e-5))
-        return spec_log
+        return self.linear_to_log(self.db_to_linear(spec_db))
 
 
 class AmplitudeToLog1pScaler(Scaler):
@@ -370,6 +376,24 @@ class DataPipeline(nn.Module):
         self.scale_converter = scale_converter
         self.scaler = scaler
         self.adjuster = adjuster
+
+    def forward_single(self, x: torch.Tensor, augment: bool = False) -> torch.Tensor:
+        """Run the pipeline on a single unpaired batch.
+
+        Used at inference time, where there is no clean reference. The
+        augmentor is skipped by default so the transform stays deterministic.
+        """
+        if self.preprocessor:
+            x = self.preprocessor(x)
+        if self.augmentor and augment:
+            x = self.augmentor(x)
+        if self.scale_converter:
+            x = self.scale_converter(x)
+        if self.scaler:
+            x = self.scaler(x)
+        if self.adjuster:
+            x = self.adjuster(x)
+        return x
 
     def forward(
         self, x: torch.Tensor, y: torch.Tensor

@@ -11,3 +11,7 @@ wheels/
 
 # MacOS specific files
 .DS_Store
+
+# Downloaded pretrained vocoder weights
+pretrained_models/
+tmp_hifigan/
