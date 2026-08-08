@@ -1,3 +1,10 @@
+# Author: Hubert Mąka
+# Copyright (c) 2026 Hubert Mąka
+#
+# SPDX-License-Identifier: MIT
+# Licensed under the MIT License. See the LICENSE file in the project root
+# for the full license text.
+
 """PyTorch Lightning training strategy for MelReGAN.
 
 Implements a manually-optimised conditional GAN loop with:

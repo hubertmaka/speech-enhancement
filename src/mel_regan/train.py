@@ -1,3 +1,10 @@
+# Author: Hubert Mąka
+# Copyright (c) 2026 Hubert Mąka
+#
+# SPDX-License-Identifier: MIT
+# Licensed under the MIT License. See the LICENSE file in the project root
+# for the full license text.
+
 """CLI-friendly training entry point for MelReGAN.
 
 Run as a module (``python -m src.mel_regan.train --help``) or via the
