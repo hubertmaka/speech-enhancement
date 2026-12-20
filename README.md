@@ -57,6 +57,32 @@ with WHAM! noise at SNRs sampled uniformly in [-2.5 dB, 17.5 dB]).
 Evaluation combines reference metrics (PESQ, STOI, ESTOI) with the
 reference-free SQUIM objective/subjective estimator.
 
+## Results at a glance
+
+MelReGAN comes close to the diffusion model SGMSE+ in estimated perceived quality
+with fewer parameters, and it needs a single generator pass per segment instead of
+iterative diffusion sampling.
+
+| Model | DNSMOS ↑ | SQUIM-MOS ↑ | Parameters at inference |
+|---|---:|---:|---:|
+| Noisy input | 2.65 | 2.66 | – |
+| Conv-TasNet | 3.33 | 3.91 | 5.0 M |
+| CleanUNet | 3.43 | 3.79 | 46.1 M |
+| SGMSE+ (diffusion) | **3.84** | **4.28** | 65.6 M |
+| **MelReGAN (this work)** | 3.75 | 4.23 | 25.2 M |
+
+Mean scores on the EARS-WHAM! test set (597 enhanced files per model; the noisy row uses 290).
+DNSMOS and SQUIM-MOS estimate perceived quality without a reference recording.
+MelReGAN's parameter count is the generator (11.25 M) plus the HiFi-GAN vocoder (13.94 M).
+
+Waveform metrics such as SI-SDR favour the discriminative models, because the
+vocoder does not preserve the original phase. MelReGAN's reference metrics
+(PESQ, STOI) are computed against a vocoder-resynthesised reference, so they are
+not directly comparable with the other models. All models and metrics are in the
+[evaluation repository](https://github.com/hubertmaka/speech-enhancement-evaluations).
+
+**Listen:** noisy, enhanced and clean recordings are in [`examples/`](examples/).
+
 ## Repository layout
 
 ```
